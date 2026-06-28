@@ -766,14 +766,19 @@ impl Decoder {
 
         // Section 7.4.3: when present in multiple slices of the same picture,
         // `dec_ref_pic_marking` must be identical. Only the first slice's
-        // marking is consulted at finalize time, so this catches malformed
-        // streams that disagree across slices.
-        debug_assert!(
-            current.slices_seen == 0
-                || slice.header.dec_ref_pic_marking
-                    == current.first_slice_header.dec_ref_pic_marking,
-            "dec_ref_pic_marking mismatch across slices of the same picture"
-        );
+        // marking is consulted at finalize time, so a disagreement across
+        // slices is a malformed stream. This value is bitstream-controlled,
+        // so it is rejected at runtime rather than checked with a
+        // `debug_assert!`, which panicked on hostile multi-slice input
+        // (cascadia#35).
+        if current.slices_seen != 0
+            && slice.header.dec_ref_pic_marking
+                != current.first_slice_header.dec_ref_pic_marking
+        {
+            return Err(DecoderError::MisformedData(
+                "dec_ref_pic_marking differs across slices of the same picture".into(),
+            ));
+        }
 
         // Section 8.2.4: reference picture lists are constructed before
         // parsing -- temporal direct prediction (used during B-slice parsing)
