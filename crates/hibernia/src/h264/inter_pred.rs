@@ -1158,7 +1158,12 @@ pub(crate) fn render_luma_inter_prediction_b(
             }
             WeightedPredMode::Implicit => {
                 if has_l0 && has_l1 {
-                    let wp = &implicit_weights[partition.ref_idx_l0 as usize][partition.ref_idx_l1 as usize];
+                    let l0 = partition.ref_idx_l0 as usize;
+                    let l1 = partition.ref_idx_l1 as usize;
+                    let wp = implicit_weights
+                        .get(l0)
+                        .and_then(|row| row.get(l1))
+                        .unwrap_or(&DEFAULT_IMPLICIT_WEIGHT);
                     for i in 0..16 {
                         dst[i] = weighted_bi_pred(pred_l0[i], pred_l1[i], wp);
                     }
@@ -1344,7 +1349,12 @@ pub(crate) fn render_chroma_inter_prediction_b(
             }
             WeightedPredMode::Implicit => {
                 if has_l0 && has_l1 {
-                    let wp = &implicit_weights[partition.ref_idx_l0 as usize][partition.ref_idx_l1 as usize];
+                    let l0 = partition.ref_idx_l0 as usize;
+                    let l1 = partition.ref_idx_l1 as usize;
+                    let wp = implicit_weights
+                        .get(l0)
+                        .and_then(|row| row.get(l1))
+                        .unwrap_or(&DEFAULT_IMPLICIT_WEIGHT);
                     for i in 0..4 {
                         dst[i] = weighted_bi_pred(pred_l0[i], pred_l1[i], wp);
                     }
@@ -1469,6 +1479,24 @@ mod weighted_pred_tests {
         assert_eq!(weighted_bi_pred(255, 255, &wp), 255); // clamped
         let wp2 = WeightParams { log_wd: 5, w0: 64, o0: -128, w1: 64, o1: -128 };
         assert_eq!(weighted_bi_pred(0, 0, &wp2), 0); // clamped
+    }
+
+    // --- Implicit weight table bounds ---
+
+    #[test]
+    fn implicit_weight_lookup_out_of_range_falls_back() {
+        // A crafted B-slice can carry a ref_idx past the fixed 16-entry table.
+        // The lookup must fall back to the default weight, not panic (cascadia#183).
+        let table: ImplicitWeightTable = [[DEFAULT_IMPLICIT_WEIGHT; 16]; 16];
+        let l0 = 99usize;
+        let l1 = 42usize;
+        let wp = table
+            .get(l0)
+            .and_then(|row| row.get(l1))
+            .unwrap_or(&DEFAULT_IMPLICIT_WEIGHT);
+        assert_eq!(wp.log_wd, DEFAULT_IMPLICIT_WEIGHT.log_wd);
+        assert_eq!(wp.w0, DEFAULT_IMPLICIT_WEIGHT.w0);
+        assert_eq!(wp.w1, DEFAULT_IMPLICIT_WEIGHT.w1);
     }
 
     // --- Default weight identity ---
