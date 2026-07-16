@@ -766,14 +766,19 @@ impl Decoder {
 
         // Section 7.4.3: when present in multiple slices of the same picture,
         // `dec_ref_pic_marking` must be identical. Only the first slice's
-        // marking is consulted at finalize time, so this catches malformed
-        // streams that disagree across slices.
-        debug_assert!(
-            current.slices_seen == 0
-                || slice.header.dec_ref_pic_marking
-                    == current.first_slice_header.dec_ref_pic_marking,
-            "dec_ref_pic_marking mismatch across slices of the same picture"
-        );
+        // marking is consulted at finalize time, so a disagreement across
+        // slices is a malformed stream. This value is bitstream-controlled,
+        // so it is rejected at runtime rather than checked with a
+        // `debug_assert!`, which panicked on hostile multi-slice input
+        // (cascadia#35).
+        if current.slices_seen != 0
+            && slice.header.dec_ref_pic_marking
+                != current.first_slice_header.dec_ref_pic_marking
+        {
+            return Err(DecoderError::MisformedData(
+                "dec_ref_pic_marking differs across slices of the same picture".into(),
+            ));
+        }
 
         // Section 8.2.4: reference picture lists are constructed before
         // parsing -- temporal direct prediction (used during B-slice parsing)
@@ -1041,7 +1046,7 @@ impl Decoder {
                         }
                     }
                     Macroblock::I(imb) => {
-                        qp = next_qp(qp, imb.mb_qp_delta, qp_bd_offset_y);
+                        qp = next_qp(qp, imb.mb_qp_delta, qp_bd_offset_y)?;
                         let residuals = restore_residuals(
                             imb.residual.as_deref(),
                             ColorPlane::Y,
@@ -1112,7 +1117,7 @@ impl Decoder {
                         }
                     }
                     Macroblock::P(block) => {
-                        qp = next_qp(qp, block.mb_qp_delta, qp_bd_offset_y);
+                        qp = next_qp(qp, block.mb_qp_delta, qp_bd_offset_y)?;
                         let residuals = restore_residuals(
                             block.residual.as_deref(),
                             ColorPlane::Y,
@@ -1151,7 +1156,7 @@ impl Decoder {
                         }
                     }
                     Macroblock::B(block) => {
-                        qp = next_qp(qp, block.mb_qp_delta, qp_bd_offset_y);
+                        qp = next_qp(qp, block.mb_qp_delta, qp_bd_offset_y)?;
                         let residuals = restore_residuals(
                             block.residual.as_deref(),
                             ColorPlane::Y,
@@ -1666,10 +1671,21 @@ fn restore_residuals(
 }
 
 // Section 7.4.5.1 / 8.5.10: apply mb_qp_delta with wraparound across the
-// quantizer range [-qp_bd_offset_y, 51].
+// quantizer range [-qp_bd_offset_y, 51]. An out-of-range mb_qp_delta can drive
+// the result negative (Rust's truncating %), which later wraps `as u8` and
+// indexes the fixed deblock tables / overflows the residual shift out of
+// bounds. Reject rather than clamp: the stream is non-conforming.
 #[inline]
-fn next_qp(qp: i32, mb_qp_delta: i32, qp_bd_offset_y: i32) -> i32 {
-    (qp + mb_qp_delta + 52 + 2 * qp_bd_offset_y) % (52 + qp_bd_offset_y) - qp_bd_offset_y
+fn next_qp(qp: i32, mb_qp_delta: i32, qp_bd_offset_y: i32) -> Result<i32, DecoderError> {
+    let derived =
+        (qp + mb_qp_delta + 52 + 2 * qp_bd_offset_y) % (52 + qp_bd_offset_y) - qp_bd_offset_y;
+    if !(-qp_bd_offset_y..=51).contains(&derived) {
+        return Err(DecoderError::MisformedData(format!(
+            "mb_qp_delta {mb_qp_delta} yields QP {derived} outside legal [{}, 51]",
+            -qp_bd_offset_y
+        )));
+    }
+    Ok(derived)
 }
 
 /// Validate a parsed SPS against limits the parser doesn't enforce: Annex A.3
@@ -1776,6 +1792,24 @@ mod tests {
             frame_mbs_only_flag: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn next_qp_rejects_out_of_range_delta() {
+        // Starting QP 0 with mb_qp_delta -53 wraps below the legal floor (the
+        // truncating % yields -1). Must be rejected, not returned as a negative
+        // QP that later indexes the deblock tables OOB (cascadia#191).
+        match next_qp(0, -53, 0) {
+            Err(DecoderError::MisformedData(_)) => {}
+            other => panic!("expected MisformedData for out-of-range QP, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn next_qp_accepts_in_range_delta() {
+        assert_eq!(next_qp(26, 5, 0).unwrap(), 31);
+        assert_eq!(next_qp(0, 0, 0).unwrap(), 0);
+        assert_eq!(next_qp(51, 0, 0).unwrap(), 51);
     }
 
     #[test]
